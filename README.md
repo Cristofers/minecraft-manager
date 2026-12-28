@@ -59,6 +59,16 @@ Omit javaVersion for automatic selection. Use simple names beginning with a lett
 * The [installer guide](https://github.com/nothub/mrpack-install/blob/v0.23.1/USAGE.md#a-stable-start-command) documents named launchers. Quilt uses mc.jar. Other loaders use server.jar. Forge 1.17+ and NeoForge also use @user_jvm_args.txt before the profile heap options. Missing required files abort installation. Generated run.sh is not executed.
 * Java selection probes /usr/lib/jvm/*/bin/java and reads Mojang version metadata. Offline defaults are Java 25 for 26.x, 21 from 1.20.5, 17 from 1.18, 16 for 1.17 and 8 for older releases. Overrides support 17, 21 and 25 at or above the requirement. Forge and NeoForge are pinned to the required major as a conservative compatibility check. Check individual mod requirements yourself. JAVA_HOME and PATH change only for child processes.
 
+## Shared server properties
+
+The tracked `shared.properties.txt` in the repository root sets `white-list=false` and `enforce-whitelist=false`. **These defaults disable the whitelist.** Review them before installing or updating a private server. Keep secrets out of this file.
+
+Use one `key=value` per line. The first equals sign separates the key from the value. Blank lines and lines starting with `#` or `!` are ignored. Keys may contain letters, digits, dots, underscores and hyphens. Duplicate keys, malformed lines, continuations and overrides of `level-name` or `server-port` abort the operation.
+
+With Minecraft stopped, run `mc apply-properties` for all installed profiles or `mc apply-properties vanilla` for just vanilla. Neither command starts the server. Each profile reports changed keys or prints `unchanged`. Changes are atomic per file, so an error on a later profile can leave earlier profiles updated. Rerunning skips unchanged files.
+
+`mc install` and `mc update` apply these settings in staging alongside the profile port, after restoring protected files and before any restart. Matching values are replaced and missing keys are appended. Removing a shared key leaves its last installed value in place.
+
 ## Backup and recovery
 
 Run `mc stop` then `mc backup`. Archives are UTC-stamped tar.gz files in backups/. Updates also retain the former directory as a timestamped .previous directory. Budget space for a full copy plus the archive. No automatic pruning occurs. Inspect .partial archives and hidden .stage-* directories after failures. A crash between the two directory renames can leave the installed path absent. Restore the corresponding .previous directory before restarting.

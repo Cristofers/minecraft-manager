@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from minecraft_manager import backup, cli, config, installer, java, profiles, server
+from minecraft_manager import backup, cli, config, installer, java, profiles, server, shared
 
 
 class ManagerTests(unittest.TestCase):
@@ -25,7 +25,10 @@ class ManagerTests(unittest.TestCase):
         self.folder.mkdir(parents=True)
         self.live.mkdir()
         self.bak.mkdir()
+        self.source = root / "shared.properties.txt"
+        self.source.write_text("white-list=false\n")
         for module, key, path in [
+            (shared, "SOURCE", self.source), (cli, "LIVE", self.live),
             (profiles, "DEFS", self.defs), (profiles, "ACTIVE", root / "active"),
             (profiles, "LIVE", self.live), (installer, "LIVE", self.live),
             (installer, "BACKUPS", self.bak), (backup, "BACKUPS", self.bak)
@@ -38,6 +41,49 @@ class ManagerTests(unittest.TestCase):
     def write(self, **extra):
         (self.folder / "profile.json").write_text(json.dumps(self.data | extra))
         return profiles.definition("sample")
+
+    @patch.object(server, "stopped")
+    def test_apply_properties(self, stopped):
+        self.source.write_text(" # comment\n\n! ignored\n motd = a=b\nwhite-list=false\n")
+        for name in ("one", "two"):
+            folder = self.live / name
+            shutil.copytree(self.folder, folder / "manager")
+            (folder / "server.jar").touch()
+        (self.live / ".stage-test/manager").mkdir(parents=True)
+        first = self.live / "one/server.properties"
+        second = self.live / "two/server.properties"
+        prefix = b"# keep\r\nlevel-name=custom\r\nserver-port=1234\r\nother=x=y\r\n"
+        first.write_bytes(prefix + b"motd = old")
+        first.chmod(0o640)
+        mode = first.stat().st_mode
+        cli.dispatch("apply-properties", "one")
+        stopped.assert_called_once()
+        self.assertFalse(second.exists())
+        self.assertEqual(first.read_bytes(), prefix + b"motd=a=b\r\nwhite-list=false\r\n")
+        self.assertEqual(first.stat().st_mode, mode)
+        cli.dispatch("apply-properties", None)
+        self.assertEqual(second.read_text(), "motd=a=b\nwhite-list=false\n")
+        with patch.object(shared, "write_atomic") as write:
+            cli.dispatch("apply-properties", None)
+            write.assert_not_called()
+
+    def test_failed_properties_replace(self):
+        path = self.live / "server.properties"
+        path.write_bytes(b"white-list=true")
+        with patch.object(shared.os, "replace", side_effect=OSError("failed")):
+            with self.assertRaises(OSError):
+                shared.apply(self.live, "sample", shared.read())
+        self.assertEqual(path.read_bytes(), b"white-list=true")
+        self.assertEqual(list(self.live.iterdir()), [path])
+
+    def test_invalid_shared(self):
+        for bad in ("missing", "=empty", "bad key=x", "a:1", "a=2", "x=bad\\",
+                    "level-name=other", "server-port=42"):
+            with self.subTest(bad=bad):
+                self.source.write_text("a=1\n" + bad)
+                with self.assertRaises(ValueError):
+                    installer.apply("sample")
+                self.assertFalse(list(self.live.iterdir()))
 
     def test_invalid(self):
         for extra in [dict(memory={"min": "5G", "max": "4G"}), dict(port=True),
@@ -116,6 +162,9 @@ class ManagerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             installer.apply("sample")
         dest, _ = profiles.installed("sample")
+        props = dest / "server.properties"
+        self.assertIn("white-list=false", props.read_text())
+        props.write_text("white-list=true\nmotd=keep\nserver-port=25565\n")
         (dest / "world").mkdir()
         (dest / "world/level.dat").write_text("world")
         (dest / "packstate.json").write_text("state")
@@ -129,12 +178,13 @@ class ManagerTests(unittest.TestCase):
         run.side_effect = install
         installer.apply("sample", True)
         self.assertEqual(profiles.installed("sample")[1].port, 25566)
+        self.assertEqual(props.read_text(), "white-list=false\nmotd=keep\nserver-port=25566\n")
         self.assertEqual((dest / "world/level.dat").read_text(), "world")
         self.assertEqual((dest / "packstate.json").read_text(), "state")
 
     @patch.object(server, "running", return_value=True)
     def test_busy(self, _):
-        for cmd in ["install", "profile", "backup", "start"]:
+        for cmd in ["install", "profile", "backup", "start", "apply-properties"]:
             with self.assertRaisesRegex(ValueError, "Stop"):
                 cli.dispatch(cmd, "sample")
 
@@ -187,7 +237,8 @@ class WorkflowTests(unittest.TestCase):
         data = dict(type="vanilla", minecraftVersion="1.21", port=25565,
                     memory={"min": "1G", "max": "2G"})
         definition.write_text(json.dumps(data))
-        git("add", "src", "profiles")
+        (upstream / "shared.properties.txt").write_text("white-list=false\n")
+        git("add", "src", "profiles", "shared.properties.txt")
         git("commit", "-m", "initial")
         git("clone", str(upstream), str(self.repo))
         self.dest = self.repo / "servers/sample"

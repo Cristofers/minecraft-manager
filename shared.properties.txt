@@ -1,0 +1,5 @@
+white-list=false
+enforce-whitelist=false
+difficulty=normal
+level-name=world
+online-mode=true

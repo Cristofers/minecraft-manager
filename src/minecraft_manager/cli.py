@@ -6,7 +6,7 @@ import tarfile
 import tempfile
 from zipfile import BadZipFile
 
-from . import installer, profiles, server
+from . import installer, profiles, server, shared
 from .backup import backup
 from .config import DEFS, LIVE, REPO, ROOT, child
 
@@ -117,6 +117,16 @@ def dispatch(cmd: str, name: str | None) -> list[str] | None:
             profiles.select(name)
         elif cmd == "install":
             installer.apply(name)
+        elif cmd == "apply-properties":
+            settings = shared.read()
+            names = [name] if name is not None else sorted(
+                d.name for d in LIVE.iterdir()
+                if not d.name.startswith(".") and (d / "manager").is_dir())
+            if not names:
+                print("No installed profiles")
+            for key in names:
+                folder, _ = profiles.installed(key)
+                shared.apply(folder, key, settings)
         elif cmd == "backup":
             backup(profiles.installed(profiles.active())[0])
 
@@ -128,6 +138,7 @@ def main() -> int:
         action = sub.add_parser(cmd)
         if cmd in ("profile", "install"):
             action.add_argument("name")
+    sub.add_parser("apply-properties").add_argument("name", nargs="?", metavar="PROFILE")
     args = parser.parse_args()
     try:
         import fcntl

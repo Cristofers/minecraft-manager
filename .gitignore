@@ -3,6 +3,7 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/shared.properties.txt
 !/setup.sh
 !/pyproject.toml
 !/src/minecraft_manager/*.py
