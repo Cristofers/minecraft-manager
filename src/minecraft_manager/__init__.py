@@ -1,0 +1,1 @@
+"""Minecraft profile manager."""

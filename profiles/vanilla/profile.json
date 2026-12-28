@@ -1,0 +1,6 @@
+{
+  "type": "vanilla",
+  "minecraftVersion": "26.4.1",
+  "memory": { "min": "2G", "max": "4G" },
+  "port": 25565
+}
