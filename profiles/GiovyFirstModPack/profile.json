@@ -1,0 +1,9 @@
+{
+  "type": "modpack",
+  "modpack": "GiovyFirstModPack.mrpack",
+  "memory": {
+    "min": "2G",
+    "max": "4G"
+  },
+  "port": 25565
+}
