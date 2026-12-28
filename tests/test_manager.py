@@ -1,12 +1,14 @@
 import io
 import json
+import shutil
 import subprocess
+import tarfile
 import sys
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -132,7 +134,7 @@ class ManagerTests(unittest.TestCase):
 
     @patch.object(server, "running", return_value=True)
     def test_busy(self, _):
-        for cmd in ["install", "profile", "backup", "update", "start"]:
+        for cmd in ["install", "profile", "backup", "start"]:
             with self.assertRaisesRegex(ValueError, "Stop"):
                 cli.dispatch(cmd, "sample")
 
@@ -145,3 +147,157 @@ class ManagerTests(unittest.TestCase):
             server.stop()
         self.assertEqual([call.args[0][-1] for call in run.call_args_list],
                          ["save-all flush\r", "stop\r"])
+
+    def test_lock_contention(self):
+        locks = Mock(LOCK_EX=2, LOCK_NB=4)
+        with patch.dict(sys.modules, {"fcntl": locks, "pwd": Mock()}), \
+                patch.object(cli, "ROOT", self.live.parent), \
+                patch.object(cli.os, "geteuid", return_value=1001, create=True), \
+                patch.object(sys, "argv", ["mc", "update"]), patch.object(cli, "sync") as sync:
+            sys.modules["pwd"].getpwuid.return_value.pw_name = "minecraft"
+            locks.flock.side_effect = BlockingIOError
+            self.assertEqual(cli.main(), 3)
+            sync.assert_not_called()
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name).resolve()
+        upstream = base / "upstream"
+        upstream.mkdir()
+        self.repo = base / "checkout"
+        self.enterContext(patch.object(cli, "REPO", self.repo))
+        self.enterContext(patch.object(server, "stopped"))
+        self.running = self.enterContext(patch.object(server, "running", return_value=False))
+        self.stop = self.enterContext(patch.object(server, "stop"))
+
+        def git(*args):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                            "-c", "commit.gpgsign=false", *args], cwd=upstream,
+                           capture_output=True, check=True)
+
+        git("init")
+        src = upstream / "src/minecraft_manager"
+        shutil.copytree(Path(cli.__file__).parent, src, ignore=shutil.ignore_patterns("__pycache__"))
+        profile = upstream / "profiles/sample"
+        profile.mkdir(parents=True)
+        definition = profile / "profile.json"
+        data = dict(type="vanilla", minecraftVersion="1.21", port=25565,
+                    memory={"min": "1G", "max": "2G"})
+        definition.write_text(json.dumps(data))
+        git("add", "src", "profiles")
+        git("commit", "-m", "initial")
+        git("clone", str(upstream), str(self.repo))
+        self.dest = self.repo / "servers/sample"
+        shutil.copytree(self.repo / "profiles/sample", self.dest / "manager")
+        (self.repo / "active-profile.txt").write_text("sample")
+        (self.repo / "backups").mkdir()
+        (self.dest / "server.jar").write_text("old")
+        (self.dest / "world/playerdata").mkdir(parents=True)
+        (self.dest / "world/playerdata/user.dat").write_text("player")
+        (self.dest / "eula.txt").write_text("eula=false")
+        self.session = self.repo / "running"
+        self.session.touch()
+        self.lock = self.enterContext((self.repo / ".manager.lock").open("a"))
+        definition.write_text(json.dumps(data | dict(port=25566)))
+        # Only the pulled revision has these stand-ins for external services.
+        (src / "server.py").write_text("""
+from .config import ROOT
+session = ROOT / 'running'
+def running():
+    return session.exists()
+def stop():
+    session.unlink()
+def stopped():
+    assert not running()
+def start():
+    session.touch()
+    if (ROOT / 'fail-start').exists():
+        raise ValueError('startup failed')
+""")
+        with (src / "installer.py").open("a") as stream:
+            stream.write("""
+from .config import ROOT
+java.choose = lambda p: Path('java')
+def simulate(args, cwd, **kwargs):
+    assert not (ROOT / 'running').exists()
+    assert list(BACKUPS.glob('*.tar.gz'))
+    if (ROOT / 'fail-install').exists():
+        raise ValueError('installer failed')
+    (cwd / 'server.jar').write_text('new')
+subprocess.run = simulate
+original_launch = launch
+def launch(p, folder, binary):
+    if folder == LIVE / 'sample' and (ROOT / 'fail-validation').exists():
+        raise ValueError('published launcher invalid')
+    return original_launch(p, folder, binary)
+""")
+        git("add", "src", "profiles")
+        git("commit", "-m", "update")
+
+    def test_sync_only(self):
+        cli.dispatch("sync", None)
+        self.assertTrue(self.session.exists())
+        self.assertEqual(config.load(self.repo / "profiles/sample").port, 25566)
+        self.assertEqual(config.load(self.dest / "manager").port, 25565)
+        self.assertFalse(list((self.repo / "backups").iterdir()))
+
+    def test_running(self):
+        cli.update(self.lock.fileno())
+        self.assertTrue(self.session.exists())
+        self.assertEqual(config.load(self.dest / "manager").port, 25566)
+        self.assertEqual((self.dest / "server.jar").read_text(), "new")
+        self.assertEqual((self.dest / "world/playerdata/user.dat").read_text(), "player")
+        self.assertEqual((self.dest / "eula.txt").read_text(), "eula=false")
+        self.assertTrue(list((self.repo / "backups").glob("*.previous")))
+
+    def test_stopped(self):
+        self.session.unlink()
+        cli.update(self.lock.fileno())
+        self.assertFalse(self.session.exists())
+
+    def check_failure(self, marker):
+        (self.repo / marker).touch()
+        with self.assertRaisesRegex(ValueError, "aborted"):
+            cli.update(self.lock.fileno())
+        self.assertFalse(self.session.exists())
+        self.assertEqual((self.dest / "server.jar").read_text(), "old")
+        self.assertEqual(config.load(self.dest / "manager").port, 25565)
+        with tarfile.open(next((self.repo / "backups").glob("*.tar.gz"))) as archive:
+            self.assertEqual(archive.extractfile("sample/server.jar").read(), b"old")
+
+    def test_invalid_definition(self):
+        cli.sync()
+        (self.repo / "profiles/sample/profile.json").write_text("{}")
+        with self.assertRaisesRegex(ValueError, "aborted"):
+            cli.update(self.lock.fileno())
+        self.assertFalse(self.session.exists())
+        self.assertFalse(list((self.repo / "backups").iterdir()))
+        self.assertEqual((self.dest / "server.jar").read_text(), "old")
+
+    def test_backup_failure(self):
+        (self.repo / "backups").rename(self.repo / "unavailable")
+        with self.assertRaisesRegex(ValueError, "aborted"):
+            cli.update(self.lock.fileno())
+        self.assertFalse(self.session.exists())
+        self.assertEqual((self.dest / "server.jar").read_text(), "old")
+        self.assertFalse(list((self.repo / "servers").glob(".stage-*")))
+
+    def test_restart_failure(self):
+        self.check_failure("fail-start")
+
+    def test_validation_failure(self):
+        self.check_failure("fail-validation")
+
+    def test_installer_failure(self):
+        self.check_failure("fail-install")
+
+    def test_sync_failure(self):
+        self.running.return_value = True
+        with patch.object(cli, "sync", side_effect=OSError("pull failed")):
+            with self.assertRaisesRegex(OSError, "pull failed"):
+                cli.update(self.lock.fileno())
+        self.stop.assert_called_once()
+        self.assertFalse(list((self.repo / "backups").iterdir()))

@@ -48,21 +48,26 @@ def properties(folder: Path, port: int | None = None) -> str:
     return world
 
 
-def apply(name: str, update: bool = False) -> None:
+def update_profile(name: str) -> Profile:
+    _, old = profiles.installed(name)
+    p = profiles.definition(name)
+    if old.loader != p.loader:
+        raise ValueError("Use a new profile to change loaders")
+    return p
+
+
+def apply(name: str, update: bool = False) -> Path | None:
     dest = child(LIVE, name)
     if dest.exists() != update:
         raise ValueError("Update requires an installation, install requires an unused name")
-    p = profiles.definition(name)
-    binary = java.choose(p)
+    p = update_profile(name) if update else profiles.definition(name)
     protected = {"world", "eula.txt", "server.properties", "ops.json", "whitelist.json",
                  "banned-ips.json", "banned-players.json", "usercache.json", "manager"}
     if update:
-        _, old = profiles.installed(name)
-        if old.loader != p.loader:
-            raise ValueError("Use a new profile to change loaders")
         protected.add(properties(dest))
         protected.update(f.name for f in dest.iterdir() if (f / "level.dat").exists())
         backup(dest)
+    binary = java.choose(p)
     # Keep failed stages for inspection. Only publish after validation.
     stage = Path(tempfile.mkdtemp(prefix=".stage-", dir=LIVE))
     print(f"Staging in {stage}", flush=True)
@@ -94,14 +99,23 @@ def apply(name: str, update: bool = False) -> None:
         raise ValueError("Profile changed during installation")
     properties(stage, p.port)
     launch(p, stage, binary)
+    previous = None
     if update:
         previous = BACKUPS / f"{name}-{stamp()}.previous"
         dest.rename(previous)
         try:
             stage.rename(dest)
+            _, installed = profiles.installed(name)
+            if installed != replace(p, pack=dest / "manager" / p.pack.name if p.pack else None):
+                raise ValueError("Published profile does not match definition")
+            properties(dest)
+            launch(installed, dest, binary)
         except BaseException:
+            if dest.exists():
+                dest.rename(stage)
             previous.rename(dest)
             raise
     else:
         stage.rename(dest)
     print(f"Installed {name}")
+    return previous

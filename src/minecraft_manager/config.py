@@ -4,10 +4,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from zipfile import ZipFile
 
-ROOT = Path("/srv/minecraft")
-REPO = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[2]
+REPO = ROOT
 DEFS = REPO / "profiles"
-LIVE = ROOT / "profiles"
+LIVE = ROOT / "servers"
 BACKUPS = ROOT / "backups"
 
 

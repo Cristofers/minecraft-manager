@@ -10,3 +10,12 @@
 !/profiles/*/profile.json
 !/profiles/*/*.mrpack
 .venv/
+/servers/
+/backups/
+/active-profile.txt
+*.lock
+*.tmp
+*.partial
+*.temp
+*~
+/.minecraft-manager.*

@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tarfile
+import tempfile
 from zipfile import BadZipFile
 
 from . import installer, profiles, server
@@ -10,9 +11,77 @@ from .backup import backup
 from .config import DEFS, LIVE, REPO, ROOT, child
 
 
+def sync() -> None:
+    subprocess.run(["git", "-C", str(REPO), "pull", "--ff-only"], check=True)
+
+
+def ensure_stopped() -> None:
+    if server.running():
+        server.stop()
+    server.stopped()
+
+
+def update_server() -> None:
+    name = profiles.active()
+    installer.update_profile(name)
+    restart = server.running()
+    if restart:
+        server.stop()
+    server.stopped()
+    previous = installer.apply(name, update=True)
+    if restart:
+        try:
+            server.start()
+        except BaseException:
+            # A failed start may still have spawned a process.
+            ensure_stopped()
+            dest = child(LIVE, name)
+            failed = LIVE / f".stage-{previous.name}.failed"
+            dest.rename(failed)
+            previous.rename(dest)
+            raise
+
+
+# Private worker status distinguishes handled failures from interpreter errors.
+UPDATE_ABORTED = 4
+
+
+def update_worker() -> int:
+    try:
+        update_server()
+        return 0
+    except Exception as error:
+        print(f"mc: update failed: {error}", file=sys.stderr)
+        ensure_stopped()
+        return UPDATE_ABORTED
+
+
+def update(lock_fd: int) -> None:
+    # Parent owns the manager lock. Pass it through so even a parent exit
+    # cannot unlock the checkout while the fresh interpreter is publishing.
+    try:
+        sync()
+        with tempfile.TemporaryDirectory() as cache:
+            result = subprocess.run(
+                [sys.executable, "-E", "-s", "-B", "-X", f"pycache_prefix={cache}",
+                 "-c", "from minecraft_manager.cli import update_worker; raise SystemExit(update_worker())"],
+                cwd=REPO / "src", pass_fds=(lock_fd,) if os.name == "posix" else ())
+            if result.returncode != UPDATE_ABORTED:
+                result.check_returncode()
+    except BaseException as error:
+        # Includes Git and interpreter failures before normal shutdown.
+        try:
+            ensure_stopped()
+        except Exception as stop_error:
+            raise ValueError(f"Update failed ({error}). Cannot confirm shutdown: {stop_error}") from error
+        raise
+    if result.returncode == UPDATE_ABORTED:
+        raise ValueError("Update aborted. Server stopped. See error above.")
+
+
 def dispatch(cmd: str, name: str | None) -> list[str] | None:
     if cmd == "sync":
-        subprocess.run(["git", "-C", str(REPO), "pull", "--ff-only"], check=True)
+        sync()
     elif cmd == "profiles":
         current = profiles.active() if profiles.ACTIVE.exists() else None
         names = {d.name for base in (DEFS, LIVE) for d in base.iterdir()
@@ -48,8 +117,6 @@ def dispatch(cmd: str, name: str | None) -> list[str] | None:
             profiles.select(name)
         elif cmd == "install":
             installer.apply(name)
-        elif cmd == "update":
-            installer.apply(profiles.active(), update=True)
         elif cmd == "backup":
             backup(profiles.installed(profiles.active())[0])
 
@@ -74,6 +141,9 @@ def main() -> int:
             except BlockingIOError:
                 print("Another operation is in progress", file=sys.stderr)
                 return 3
+            if args.command == "update":
+                update(lock.fileno())
+                return 0
             interactive = dispatch(args.command, getattr(args, "name", None))
         if interactive:
             return subprocess.call(interactive)

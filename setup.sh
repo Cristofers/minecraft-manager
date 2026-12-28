@@ -6,12 +6,16 @@ test -f "$repo/src/minecraft_manager/cli.py"
 id minecraft >/dev/null
 getent group minecraft >/dev/null
 for tool in screen git mrpack-install python3 sudo flock; do command -v "$tool" >/dev/null; done
-for dir in /srv/minecraft /srv/minecraft/profiles /srv/minecraft/backups; do
+for dir in "$repo" "$repo/servers" "$repo/backups"; do
     [ ! -L "$dir" ] || exit 1
     if [ ! -d "$dir" ]; then
         install -d -m 750 -o minecraft -g minecraft "$dir"
+    elif [ "$dir" != "$repo" ]; then
+        chown minecraft:minecraft "$dir"
+        chmod 750 "$dir"
     fi
-    sudo -u minecraft test -w "$dir" || { echo "minecraft needs write access to $dir"; exit 1; }
+    sudo -u minecraft test -x "$dir" && sudo -u minecraft test -w "$dir" ||
+        { echo "minecraft needs write and search access to $dir"; exit 1; }
 done
 target=/usr/local/bin/mc
 if [ -L "$target" ] || { [ -e "$target" ] && ! grep -qx '# minecraft-manager wrapper' "$target"; }; then
