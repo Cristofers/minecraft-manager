@@ -2,6 +2,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 from . import java, profiles
@@ -89,8 +90,7 @@ def apply(name: str, update: bool = False) -> None:
     shutil.copy2(profiles.DEFS / name / "profile.json", snapshot)
     if p.pack:
         shutil.copy2(p.pack, snapshot)
-    if load(snapshot) != Profile(p.version, p.loader, p.release, p.minimum, p.maximum,
-                                  p.port, p.java, snapshot / p.pack.name if p.pack else None):
+    if load(snapshot) != replace(p, pack=snapshot / p.pack.name if p.pack else None):
         raise ValueError("Profile changed during installation")
     properties(stage, p.port)
     launch(p, stage, binary)
