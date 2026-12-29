@@ -2,3 +2,5 @@ white-list=false
 enforce-whitelist=false
 difficulty=normal
 online-mode=true
+view-distance=8
+simulation-distance=6
